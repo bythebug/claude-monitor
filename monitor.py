@@ -206,6 +206,27 @@ def is_blocked(config_dir: str = DEFAULT_CONFIG_DIR) -> tuple[bool, str, str]:
     return False, "", ""
 
 
+def _applescript_input(title: str, message: str, default: str = "") -> str | None:
+    """Show a native macOS input dialog via osascript. Returns text or None if cancelled."""
+    script = (
+        f'display dialog "{message}" '
+        f'with title "{title}" '
+        f'default answer "{default}" '
+        f'buttons {{"Cancel", "Save"}} '
+        f'default button "Save"'
+    )
+    result = subprocess.run(
+        ["osascript", "-e", script],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        return None
+    for part in result.stdout.strip().split(", "):
+        if part.startswith("text returned:"):
+            return part[len("text returned:"):]
+    return None
+
+
 def _active_account(cfg: dict) -> tuple[str, str]:
     """Return (claude_cmd, config_dir) from config, with sensible defaults."""
     cmd = cfg.get("claude_cmd") or "claude"
@@ -268,25 +289,15 @@ class ClaudeMonitorApp(rumps.App):
         current_dir = cfg.get("claude_config_dir", "")
         default_text = f"{current_cmd} {current_dir}".strip()
 
-        win = rumps.Window(
-            message=(
-                "Enter: <command> [config-dir]\n\n"
-                "Examples:\n"
-                "  claude\n"
-                "  claude ~/.claude-work\n"
-                "  claude-something ~/.claude-something"
-            ),
-            title="Switch Account",
-            default_text=default_text,
-            ok="Save",
-            cancel="Cancel",
-            dimensions=(300, 24),
+        text = _applescript_input(
+            title="Claude Monitor — Switch Account",
+            message="Enter: <command> [config-dir]\\n\\nExamples:\\n  claude\\n  claude ~/.claude-work\\n  claude-something ~/.claude-something",
+            default=default_text,
         )
-        resp = win.run()
-        if not resp.clicked:
+        if text is None:
             return
 
-        parts = resp.text.strip().split(None, 1)
+        parts = text.strip().split(None, 1)
         if not parts:
             return
         cmd = parts[0]
@@ -299,7 +310,7 @@ class ClaudeMonitorApp(rumps.App):
             cfg.pop("claude_config_dir", None)
         write_config(cfg)
         self._load_account()
-        self._last_fetch = 0.0  # force immediate re-fetch
+        self._last_fetch = 0.0
         self._start_fetch()
 
     # ── background fetch ──────────────────────────────────────────────────
