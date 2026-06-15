@@ -48,6 +48,43 @@ REFRESH_INTERVAL = 60   # seconds between full /usage spawns
 DISPLAY_INTERVAL = 15   # seconds between countdown ticks
 
 STALE_BLOCKED_SECS = 6 * 3600  # ignore job state files older than 6 hours
+PROJECTS_PATTERN = os.path.expanduser("~/.claude/projects/*/*.jsonl")
+
+
+def read_today_output_tokens(config_dir: str) -> int | None:
+    """Sum output tokens from today's JSONL sessions for a given config dir."""
+    today = datetime.now().strftime("%Y-%m-%d")
+    pattern = os.path.join(config_dir, "projects", "*", "*.jsonl")
+    total = 0
+    found = False
+    for path in glob.glob(pattern):
+        if datetime.fromtimestamp(os.path.getmtime(path)).strftime("%Y-%m-%d") != today:
+            continue
+        try:
+            with open(path) as f:
+                for line in f:
+                    try:
+                        entry = json.loads(line)
+                        ts = entry.get("timestamp", "")
+                        if not (isinstance(ts, str) and ts.startswith(today)):
+                            continue
+                        usage = entry.get("message", {}).get("usage", {})
+                        if usage:
+                            total += usage.get("output_tokens", 0)
+                            found = True
+                    except Exception:
+                        continue
+        except Exception:
+            continue
+    return total if found else None
+
+
+def fmt_tokens(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
 
 
 def strip_ansi(data: bytes) -> str:
@@ -96,9 +133,11 @@ def fetch_usage_from_cli(claude_cmd: str = "claude", config_dir: str | None = No
                     break
 
             text = strip_ansi(buf)
-            # Wait until the initial UI has rendered
-            if not sent and len(text) > 80 and (">" in text or "Claude Code" in text):
-                time.sleep(0.8)
+            # Wait until the initial UI has rendered enough to accept input.
+            # Different accounts render differently (loading animation, code view, etc.)
+            # so we just wait for any substantial output before sending /usage.
+            if not sent and len(text) > 50:
+                time.sleep(1.0)
                 os.write(master, b"/usage\r")
                 sent = True
 
@@ -366,35 +405,38 @@ class ClaudeMonitorApp(rumps.App):
         with self._lock:
             data = dict(self._usage)
 
-        if not data:
-            return
-
         spct = data.get("session_pct")
         wpct = data.get("week_pct")
         sreset = data.get("session_reset_time", "")
         stz = data.get("session_reset_tz", "")
         wreset = data.get("week_reset_str", "")
 
-        countdown = ""
-        if sreset and stz:
-            try:
-                dt = parse_reset_datetime(sreset, stz)
-                countdown = format_countdown(dt)
-            except Exception:
-                pass
-
         if spct is not None:
+            # Subscription account — show percentage + countdown
+            countdown = ""
+            if sreset and stz:
+                try:
+                    dt = parse_reset_datetime(sreset, stz)
+                    countdown = format_countdown(dt)
+                except Exception:
+                    pass
             self.title = f"{spct}% · {countdown}" if countdown else f"{spct}%"
             self.session_item.title = f"Session: {spct}% used · resets in {countdown}" if countdown else f"Session: {spct}% used"
+            if wpct is not None:
+                wreset_disp = f" · resets {wreset}" if wreset else ""
+                self.week_item.title = f"Week:    {wpct}% used{wreset_disp}"
+            else:
+                self.week_item.title = "Week:    —"
         else:
-            self.title = "…"
-            self.session_item.title = "Session: loading…"
-
-        if wpct is not None:
-            wreset_disp = f" · resets {wreset}" if wreset else ""
-            self.week_item.title = f"Week:    {wpct}% used{wreset_disp}"
-        else:
-            self.week_item.title = "Week:    —"
+            # API key account — fall back to today's output tokens from JSONL
+            tokens = read_today_output_tokens(self._config_dir)
+            if tokens is not None:
+                self.title = f"◆ {fmt_tokens(tokens)}"
+                self.session_item.title = f"Today:   {fmt_tokens(tokens)} output tokens"
+            else:
+                self.title = "◆ …"
+                self.session_item.title = "Today:   no data"
+            self.week_item.title = "Week:    (API key — no limit)"
 
 
 if __name__ == "__main__":
