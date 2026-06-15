@@ -121,7 +121,8 @@ def fetch_usage_from_cli(claude_cmd: str = "claude", config_dir: str | None = No
 
     buf = b""
     sent = False
-    deadline = time.time() + 20
+    _sent_at = 0.0
+    deadline = time.time() + 30
 
     try:
         while time.time() < deadline:
@@ -133,19 +134,21 @@ def fetch_usage_from_cli(claude_cmd: str = "claude", config_dir: str | None = No
                     break
 
             text = strip_ansi(buf)
-            # Wait until the initial UI has rendered enough to accept input.
-            # Different accounts render differently (loading animation, code view, etc.)
-            # so we just wait for any substantial output before sending /usage.
+            # Wait until the initial UI has rendered. 2.5s covers both fast accounts
+            # (jasmine renders in ~0.3s) and slow ones (primary has a loading spinner).
             if not sent and len(text) > 50:
-                time.sleep(1.0)
+                time.sleep(2.5)
                 os.write(master, b"/usage\r")
                 sent = True
+                _sent_at = time.time()
 
-            if sent and "Resets" in text and "%" in text:
-                time.sleep(0.4)
+            # Exit once the output has been stable for 1.5s after /usage was sent,
+            # meaning the scan finished regardless of whether bars are shown.
+            if sent and time.time() - _sent_at >= 12:
+                # Drain any remaining output before parsing
                 try:
                     while True:
-                        r2, _, _ = select.select([master], [], [], 0.15)
+                        r2, _, _ = select.select([master], [], [], 0.3)
                         if r2:
                             buf += os.read(master, 4096)
                         else:
